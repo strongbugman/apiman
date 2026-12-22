@@ -1,10 +1,12 @@
+import re
 import typing
 
 from jinja2 import Template
 from starlette.applications import Starlette
+from starlette.datastructures import UploadFile
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
+from starlette.responses import HTMLResponse, JSONResponse
+from starlette.routing import Match, Mount, Route
 
 from .base import Apiman as _Apiman
 
@@ -34,18 +36,29 @@ class Apiman(_Apiman):
     ...     return JSONResponse(list(CATS.values()))
     """
 
+    PATH_CONVERTOR_REGEX = re.compile(r"\{(\w+):\w+\}")
+    # Older Starlette versions strip the mount prefix from scope["path"].
+    MOUNT_STRIPS_PATH = (
+        "path"
+        in Mount("/m", routes=[]).matches(
+            {"type": "http", "path": "/m/x", "root_path": ""}
+        )[1]
+    )
+
     def init_app(self, app: Starlette):
         self._app = app
-        app.on_event("startup")(lambda: self.load_specification(app))
+        # Starlette 1.0 removed on_event; requests load the specification lazily.
+        if hasattr(app, "on_event"):
+            app.on_event("startup")(lambda: self.load_specification(app))
 
         if self.swagger_template and self.swagger_url:
             swagger_html = Template(open(self.swagger_template).read()).render(
                 self.config
             )
-            self.route(app, self.swagger_url, lambda _: Response(swagger_html))
+            self.route(app, self.swagger_url, lambda _: HTMLResponse(swagger_html))
         if self.redoc_template and self.redoc_url:
             redoc_html = Template(open(self.redoc_template).read()).render(self.config)
-            self.route(app, self.redoc_url, lambda _: Response(redoc_html))
+            self.route(app, self.redoc_url, lambda _: HTMLResponse(redoc_html))
         if self.specification_url:
             self.route(
                 app,
@@ -55,17 +68,45 @@ class Apiman(_Apiman):
         self.router = app.router
 
     def get_request_schema(self, request: Request) -> dict:
-        # get regex path, eg: "/api/cats/{id}/"
-        route = request.scope.get("route")
-        path = getattr(route, "path", "") if route else ""
-        for r in self.router.routes:
-            if path:
-                break
-            match, scope = r.matches(request.scope)
-            if match.value:
-                path = getattr(r, "path", "") or scope.get("path", "")
-                break
-        return self._get_path_schema(path, request.method.lower())
+        if hasattr(self, "_app"):
+            self.load_specification(self._app)
+        path = self._match_route_path(self.router.routes, self._root_scope(request))
+        if not path:
+            path = getattr(request.scope.get("route"), "path", "")
+        return self._get_path_schema(
+            self._covert_path_rule(path), request.method.lower()
+        )
+
+    def _root_scope(self, request: Request) -> dict[str, typing.Any]:
+        """Undo the scope changes made by mounts the request went through."""
+        scope = dict(request.scope)
+        root_path = scope.get("root_path", "")
+        app_root_path = scope.get("app_root_path", root_path)
+        if self.MOUNT_STRIPS_PATH:
+            scope["path"] = root_path[len(app_root_path) :] + scope["path"]
+        scope["root_path"] = app_root_path
+        scope["path_params"] = {}
+        return scope
+
+    def _match_route_path(
+        self, routes: typing.Iterable[typing.Any], scope: dict[str, typing.Any]
+    ) -> str:
+        """Return the full path template, e.g. "/api/cats/{id}/"."""
+        partial = ""
+        for route in routes:
+            match, child_scope = route.matches(scope)
+            if match is Match.NONE:
+                continue
+            path = getattr(route, "path", "")
+            if isinstance(route, Mount):
+                sub_path = self._match_route_path(
+                    route.routes or [], {**scope, **child_scope}
+                )
+                return path + sub_path if sub_path else ""
+            if match is Match.FULL:
+                return path
+            partial = partial or path
+        return partial
 
     _UNREAD = object()
 
@@ -87,19 +128,9 @@ class Apiman(_Apiman):
 
     def get_request_data(self, request: Request, k: str) -> typing.Any:
         if k == "query":
-            data: dict[str, typing.Any] = {}
-            # e.g. [("tag", "red"), ("tag", "blue")]
-            #   -> {"tag": ["red", "blue"]}
-            for key, value in request.query_params.multi_items():
-                if key in data:
-                    current = data[key]
-                    if isinstance(current, list):
-                        current.append(value)
-                    else:
-                        data[key] = [current, value]
-                else:
-                    data[key] = value
-            return data
+            return self._collect_values(
+                (key, [value]) for key, value in request.query_params.multi_items()
+            )
         elif k == "path":
             return request.path_params
         elif k == "cookie":
@@ -110,18 +141,14 @@ class Apiman(_Apiman):
             return self._cached_request_value(request, "_json")
         elif k == "form":
             form = self._cached_request_value(request, "_form")
-            form_data: dict[str, typing.Any] = {}
-            # FormData is a MultiDict; dict(form) would silently keep only the
-            # last value. e.g. [("tag", "red"), ("tag", "blue")]
-            #   -> {"tag": ["red", "blue"]}
+            values = []
             for key, value in form.multi_items():
-                if key not in form_data:
-                    form_data[key] = value
-                elif isinstance(form_data[key], list):
-                    form_data[key].append(value)
-                else:
-                    form_data[key] = [form_data[key], value]
-            return form_data
+                if isinstance(value, UploadFile):
+                    if not value.filename:
+                        continue
+                    value = value.filename
+                values.append((key, [value]))
+            return self._collect_values(values)
         elif k == "xml":
             return self.xmltodict(self._cached_request_value(request, "_body"))
         else:
@@ -138,19 +165,31 @@ class Apiman(_Apiman):
         return self.get_request_data(request, k)
 
     def has_request_body(self, request: Request, location: str) -> bool:
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                return int(content_length) > 0
-            except ValueError:
-                pass
+        declared = self._declares_body(
+            request.headers.get("content-length"),
+            request.headers.get("transfer-encoding"),
+        )
+        if declared is not None:
+            return declared
         body = getattr(request, "_body", None)
         if body is not None:
             return bool(body)
-        if location == "form":
-            form = getattr(request, "_form", None)
+        form = getattr(request, "_form", None)
+        if form is not None:
             return bool(form)
-        return False
+        # Nothing was read yet: let get_request_data report it for a body that
+        # has to be validated.
+        return self._is_body_location(location)
+
+    async def async_has_request_body(self, request: Request, location: str) -> bool:
+        framed = self._declares_body(
+            request.headers.get("content-length"),
+            request.headers.get("transfer-encoding"),
+        )
+        if framed is None and getattr(request, "_form", None) is None:
+            # HTTP/2 bodies may have no framing headers, so only reading tells.
+            await request.body()
+        return self.has_request_body(request, location)
 
     def load_specification(
         self,
@@ -205,6 +244,17 @@ class Apiman(_Apiman):
             return self._load_specification()
         else:
             return self.specification
+
+    def add_path(
+        self, path: str, specification: dict, method: typing.Optional[str] = None
+    ):
+        return super().add_path(
+            self._covert_path_rule(path), specification, method=method
+        )
+
+    def _covert_path_rule(self, path: str) -> str:
+        # covert starlette path convertors, eg "/path/{id:int}" to "/path/{id}"
+        return self.PATH_CONVERTOR_REGEX.sub(r"{\1}", path)
 
     def route(self, app: Starlette, url: str, func: typing.Callable):
         app.add_route(url, func, methods=["GET"], include_in_schema=False)

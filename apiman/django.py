@@ -2,7 +2,7 @@ import os
 import typing
 
 from django.conf import settings
-from django.http.request import HttpRequest
+from django.http.request import HttpRequest, RawPostDataException
 from django.http.response import HttpResponse, JsonResponse
 from django.urls import get_resolver
 from jinja2 import Template
@@ -20,7 +20,7 @@ class Apiman(_Apiman):
     ... ]
     Set config in settings.py:
     >>> APIMAN_TITLE = "OpenAPI Document"
-    ... APIMNA_SPECIFICATION_URL="/apiman/specification/"
+    ... APIMAN_SPECIFICATION_URL="/apiman/specification/"
     ...
 
     Then in views:
@@ -78,6 +78,8 @@ class Apiman(_Apiman):
             k = f"APIMAN_{key.upper()}"
             if hasattr(settings, k):
                 setattr(self, key, getattr(settings, k))
+        if hasattr(settings, "APIMAN_TEMPLATE"):
+            self._load_template()
 
         if self.swagger_template and self.swagger_url:
             swagger_html = Template(open(self.swagger_template).read()).render(
@@ -96,6 +98,21 @@ class Apiman(_Apiman):
                 lambda: JsonResponse(self.load_specification(None)),
             )
         self._django_initialized = True
+
+    def _load_template(self) -> None:
+        # Settings are read after the constructor loaded the default template;
+        # keep what views registered in the meantime.
+        registered = self.specification
+        self.specification = self.load_file(self.template)
+        for path, item in (registered.get("paths") or {}).items():
+            self.add_path(path, item)
+        schemas = {
+            **registered.get("definitions", {}),
+            **registered.get("components", {}).get("schemas", {}),
+        }
+        for name, definition in schemas.items():
+            self.add_schema(name, definition)
+        self.reset()
 
     def get_request_schema(self, request: HttpRequest) -> dict:
         if not request.resolver_match:
@@ -123,10 +140,13 @@ class Apiman(_Apiman):
         elif k == "json":
             return self.json_loads(request.body)
         elif k == "form":
-            return {
-                key: values if len(values) > 1 else values[0]
-                for key, values in request.POST.lists()
-            }
+            return self._collect_values(
+                request.POST.lists(),
+                (
+                    (key, [f.name for f in files if f.name])
+                    for key, files in request.FILES.lists()
+                ),
+            )
         elif k == "xml":
             return self.xmltodict(request.body)
         else:
@@ -134,13 +154,16 @@ class Apiman(_Apiman):
 
     def has_request_body(self, request: HttpRequest, location: str) -> bool:
         _ = location
-        content_length = request.META.get("CONTENT_LENGTH")
-        if content_length:
-            try:
-                return int(content_length) > 0
-            except ValueError:
-                pass
-        return bool(getattr(request, "_body", b""))
+        declared = self._declares_body(
+            request.META.get("CONTENT_LENGTH"),
+            request.META.get("HTTP_TRANSFER_ENCODING"),
+        )
+        if declared is not None:
+            return declared
+        try:
+            return bool(request.body)
+        except RawPostDataException:  # the view already consumed a body
+            return True
 
     def _load_pattern_specification(self, pattern, base_path: str = "/"):
         if hasattr(pattern, "url_patterns"):
@@ -157,7 +180,8 @@ class Apiman(_Apiman):
             if hasattr(func, "view_class"):  # view class
                 # from class
                 specification = self.parse(func.view_class)  # type: ignore
-                self.add_path(path, specification)
+                if specification:
+                    self.add_path(path, specification)
                 # from class methods
                 for method in self.HTTP_METHODS:
                     _func = getattr(func.view_class, method, None)  # type: ignore
@@ -172,7 +196,10 @@ class Apiman(_Apiman):
                 ):  # multi method description
                     self.add_path(path, specification)
                 elif specification:
-                    for method in self.HTTP_METHODS:
+                    methods = self.HTTP_METHODS
+                    if self.version[0] <= 2:
+                        methods = methods - {"trace"}  # not defined by OpenAPI 2
+                    for method in methods:
                         self.add_path(path, specification, method=method)
 
     def load_specification(self, _: typing.Any = None) -> dict:
@@ -241,7 +268,7 @@ class Middleware:
         if not apiman._django_initialized:
             apiman.init_app()
         apiman.load_specification(None)
-        url = request.get_full_path()
+        url = request.path
         if url in apiman.views:
             return apiman.views[url]()
 

@@ -2,9 +2,10 @@ import json
 import re
 import typing
 
-from falcon import App, Request
+from falcon import MEDIA_HTML, App, MediaNotFoundError, Request
 from falcon.asgi import App as ASGIApp
 from falcon.asgi import Request as ASGIRequest
+from falcon.request import _UNSET
 from falcon.routing.compiled import CompiledRouterNode
 from jinja2 import Template
 
@@ -51,7 +52,7 @@ class Apiman(_Apiman):
                 self.swagger_url,
                 lambda req, res: (
                     setattr(res, "text", swagger_html),  # type: ignore
-                    setattr(res, "content_type", "html"),  # type: ignore
+                    setattr(res, "content_type", MEDIA_HTML),  # type: ignore
                 ),
             )
         if self.redoc_template and self.redoc_url:
@@ -62,7 +63,7 @@ class Apiman(_Apiman):
                     self.redoc_url,
                     lambda req, res: (
                         setattr(res, "text", redoc_html),  # type: ignore
-                        setattr(res, "content_type", "html"),  # type: ignore
+                        setattr(res, "content_type", MEDIA_HTML),  # type: ignore
                     ),
                 ),
             )
@@ -107,10 +108,26 @@ class Apiman(_Apiman):
 
     def has_request_body(self, request: Request, location: str) -> bool:
         _ = location
-        content_length = request.content_length
-        if content_length is not None:
-            return content_length > 0
-        return getattr(request, "_media", None) is not None
+        declared = self._declares_body(
+            request.content_length, request.get_header("Transfer-Encoding")
+        )
+        if declared is not None:
+            return declared
+        return getattr(request, "_media", _UNSET) not in (_UNSET, None)
+
+    async def async_has_request_body(self, request: Request, location: str) -> bool:
+        if (
+            location
+            and request.content_length is None
+            and isinstance(request, ASGIRequest)
+        ):
+            # HTTP/2 bodies may have no framing headers, so only reading tells.
+            try:
+                await request.get_media()
+            except MediaNotFoundError:
+                return False
+            return True
+        return self.has_request_body(request, location)
 
     async def async_get_request_data(self, request: Request, k: str) -> typing.Any:
         if k in ("json", "form", "xml"):
@@ -126,7 +143,13 @@ class Apiman(_Apiman):
 
     def _get_request_media(self, request: Request) -> typing.Any:
         if isinstance(request, ASGIRequest):
-            return getattr(request, "_media", None)
+            media = getattr(request, "_media", _UNSET)
+            if media is _UNSET:
+                raise RuntimeError(
+                    "Falcon ASGI request body was not read before validation. "
+                    "Use `await apiman.async_validate_request(request)` instead."
+                )
+            return media
         return request.media
 
     def _iter_router_roots(self) -> list[CompiledRouterNode]:

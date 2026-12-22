@@ -1,13 +1,14 @@
 import os
 
 import pytest
-from bottle import app, request, route, run
+from bottle import default_app, request, route, run
 from webtest import TestApp
 
 from apiman.bottle import Apiman
 
+app = default_app()
 apiman = Apiman()
-apiman.init_app(app[0])
+apiman.init_app(app)
 
 
 @route("/hello")
@@ -102,7 +103,7 @@ def validate(path):
 
 
 def test_app():
-    client = TestApp(app[0])
+    client = TestApp(app)
     assert client.get(apiman.config["swagger_url"]).status_code == 200
     assert client.get(apiman.config["redoc_url"]).status_code == 200
     # --
@@ -162,7 +163,7 @@ def test_app():
             == 200
         )
 
-    spec = apiman.load_specification(app[0])
+    spec = apiman.load_specification(app)
     apiman.validate_specification()
     apiman.generate_specification_file("test_bottle.yaml")
     apiman.generate_specification_file("test_bottle.json")

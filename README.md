@@ -35,15 +35,13 @@ pip install starlette uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from apiman.starlette import Apiman
 
-app = Starlette()
 apiman = Apiman()
-apiman.init_app(app)
 
 
-@app.route("/hello", methods=["GET"])
 async def hello(request: Request):
     """
     summary: Say hello
@@ -59,6 +57,10 @@ async def hello(request: Request):
     """
     apiman.validate_request(request)
     return JSONResponse({"message": f"Hello, {request.query_params['name']}!"})
+
+
+app = Starlette(routes=[Route("/hello", hello)])
+apiman.init_app(app)
 ```
 
 Run the application and open:
@@ -81,13 +83,13 @@ make docs
 
 ## Development
 
-APIMAN supports Python 3.9 through 3.12. This project uses [uv](https://docs.astral.sh/uv/) and Ruff:
+APIMAN supports Python 3.10 through 3.14. This project uses [uv](https://docs.astral.sh/uv/) and Ruff:
 
 ```bash
 make install   # create/sync .venv
 make lint      # Ruff + mypy
 make test      # lint + tests + coverage
-make test-all  # Python 3.9-3.12 via Nox
+make test-all  # Python 3.10-3.14 and oldest frameworks via Nox
 make docs      # strict MkDocs build
 make build     # sdist and wheel
 ```

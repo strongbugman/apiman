@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +39,21 @@ jobs:
         with:
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  test-legacy:
+    name: Test (oldest supported frameworks)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run tests
+        run: uvx --with nox-uv nox -s tests_legacy
 
   docs:
     name: Build Documentation
@@ -77,7 +92,7 @@ jobs:
 
   deploy-docs:
     name: Deploy Documentation
-    needs: [test, docs]
+    needs: [test, test-legacy, docs]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
@@ -94,7 +109,7 @@ jobs:
 
   release:
     name: Auto-Tag and Publish
-    needs: [test, docs]
+    needs: [test, test-legacy, docs]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
