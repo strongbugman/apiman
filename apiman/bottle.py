@@ -1,6 +1,6 @@
 import typing
 
-from bottle import Bottle, Request
+from bottle import Bottle, HTTPError, Request
 from jinja2 import Template
 
 from .base import Apiman as _Apiman
@@ -61,12 +61,9 @@ class Apiman(_Apiman):
 
     def get_request_data(self, request: Request, k: str) -> typing.Any:
         if k == "query":
-            data = {}
-            # e.g. tag=red&tag=blue -> {"tag": ["red", "blue"]}
-            for key in request.query:
-                values = request.query.getall(key)
-                data[key] = values if len(values) > 1 else values[0]
-            return data
+            return self._collect_values(
+                (key, request.query.getall(key)) for key in request.query
+            )
         elif k == "path":
             return dict(request.url_args)
         elif k == "cookie":
@@ -74,15 +71,15 @@ class Apiman(_Apiman):
         elif k == "header":
             return {key.lower(): value for key, value in dict(request.headers).items()}
         elif k == "json":
-            return request.json
+            return self._get_request_json(request)
         elif k == "form":
-            data = {}
-            # getall() preserves repeated fields instead of dropping all but
-            # one. e.g. tag=red&tag=blue -> {"tag": ["red", "blue"]}
-            for key in request.forms:
-                values = request.forms.getall(key)
-                data[key] = values if len(values) > 1 else values[0]
-            return data
+            return self._collect_values(
+                ((key, request.forms.getall(key)) for key in request.forms),
+                (
+                    (key, [f.raw_filename for f in request.files.getall(key)])
+                    for key in request.files
+                ),
+            )
         elif k == "xml":
             return self.xmltodict(request.body)
         else:
@@ -90,8 +87,17 @@ class Apiman(_Apiman):
 
     def has_request_body(self, request: Request, location: str) -> bool:
         _ = location
-        content_length = request.content_length
-        return content_length is not None and content_length > 0
+        return request.chunked or request.content_length > 0
+
+    def _get_request_json(self, request: Request) -> typing.Any:
+        content_type = self.get_request_content_type(request)
+        if self._normalize_media_type(content_type) == "application/json":
+            return request.json
+        # Bottle leaves request.json empty for types like application/problem+json
+        try:
+            return self.json_loads(request.body.read())
+        except ValueError as e:
+            raise HTTPError(400, "Invalid JSON") from e
 
     def load_specification(self, app: typing.Optional[Bottle] = None) -> dict:
         app = app or self._app

@@ -4,12 +4,30 @@ import os
 import typing
 from collections import OrderedDict
 from email.message import Message
+from urllib.parse import unquote
 
 import jsonschema_rs
 import xmltodict
 import yaml
 
 import apiman
+
+
+def _build_validator(schema: typing.Any) -> typing.Any:
+    # jsonschema-rs ignores ``format`` by default for recent JSON Schema drafts.
+    return jsonschema_rs.validator_for(schema, validate_formats=True)
+
+
+class _RequestSchema(dict):
+    """Self-contained request schema that compiles its validator only once."""
+
+    _validator: typing.Any = None
+
+    @property
+    def validator(self) -> typing.Any:
+        if self._validator is None:
+            self._validator = _build_validator(self)
+        return self._validator
 
 
 class Apiman:
@@ -20,7 +38,6 @@ class Apiman:
         "patch",
         "delete",
         "head",
-        "connect",
         "options",
         "trace",
     }
@@ -54,6 +71,8 @@ class Apiman:
     }
     BODY_REQUIRED_KEY = "__body_required__"
     BODY_MEDIA_TYPES_KEY = "__body_media_types__"
+    PARAMETER_LOCATIONS = ("query", "header", "path", "cookie")
+    REFS_KEY = "x-apiman-refs"
 
     def __init__(
         self,
@@ -127,23 +146,68 @@ class Apiman:
         for k in ref.split("/"):
             if k == "#":
                 continue
-            elif k not in data:
+            # e.g. "#/paths/~1items" -> "/items"
+            k = unquote(k).replace("~1", "/").replace("~0", "~")
+            if isinstance(data, list) and k.isdigit() and int(k) < len(data):
+                data = data[int(k)]
+            elif isinstance(data, dict) and k in data:
+                data = data[k]
+            else:
                 raise ValueError(f"Wrong ref: {ref}")
-            data = data[k]
 
         return data
 
     def expand_specification(self, obj: typing.Any) -> typing.Any:
-        if isinstance(obj, dict) and "$ref" in obj:
-            return self.get_by_ref(obj["$ref"])
-        else:
-            if isinstance(obj, list):
-                for i, o in enumerate(obj):
-                    obj[i] = self.expand_specification(o)
-            elif isinstance(obj, dict):
-                for i, o in obj.items():
-                    obj[i] = self.expand_specification(o)
-            return obj
+        """Return ``obj`` with its outermost references replaced by their targets."""
+        if isinstance(obj, dict):
+            if isinstance(obj.get("$ref"), str):
+                return self.get_by_ref(obj["$ref"])
+            return {k: self.expand_specification(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self.expand_specification(o) for o in obj]
+        return obj
+
+    def _resolve_object(self, obj: dict[str, typing.Any]) -> dict[str, typing.Any]:
+        """Follow a reference to a parameter or request body object."""
+        seen = set()
+        while isinstance(obj.get("$ref"), str):
+            ref = obj["$ref"]
+            if ref in seen:
+                raise ValueError(f"Circular ref: {ref}")
+            seen.add(ref)
+            obj = self.get_by_ref(ref)
+        return obj
+
+    def _bundle_refs(self, schema: typing.Any) -> typing.Any:
+        """Copy ``schema`` together with every document reference it reaches.
+
+        The copy can be compiled on its own, supports recursive schemas, and
+        leaves the published specification untouched.
+        """
+        names: dict[str, str] = {}
+        definitions: dict[str, typing.Any] = {}
+
+        def rewrite(node: typing.Any) -> typing.Any:
+            if isinstance(node, list):
+                return [rewrite(item) for item in node]
+            if not isinstance(node, dict):
+                return node
+            result = {key: rewrite(value) for key, value in node.items()}
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#"):
+                if ref not in names:
+                    # Register the name first so recursive schemas terminate.
+                    names[ref] = f"ref{len(names)}"
+                    definitions[names[ref]] = rewrite(self.get_by_ref(ref))
+                result["$ref"] = f"#/{self.REFS_KEY}/{names[ref]}"
+            return result
+
+        bundled = rewrite(schema)
+        if not isinstance(bundled, dict):
+            return bundled
+        if definitions:
+            bundled[self.REFS_KEY] = definitions
+        return _RequestSchema(bundled)
 
     def validate_specification(self, schema_path=""):
         if not schema_path:
@@ -158,9 +222,7 @@ class Apiman:
                     f"Unsupported OpenAPI specification version: {self.version}"
                 )
 
-        jsonschema_rs.JSONSchema(self.load_file(schema_path)).validate(
-            self.specification
-        )
+        _build_validator(self.load_file(schema_path)).validate(self.specification)
 
     def add_schema(self, name: str, definition: dict[str, typing.Any]):
         if self.version[0] > 2:
@@ -186,7 +248,8 @@ class Apiman:
         if method:
             self.specification["paths"][path][method.lower()] = specification
         else:
-            self.specification["paths"][path] = specification
+            # Views may share a path while serving different methods.
+            self.specification["paths"][path].update(specification)
         self.reset()
 
     def _get_operation_parameters(
@@ -198,10 +261,10 @@ class Apiman:
         # same name+location per the OpenAPI spec, so later entries must win.
         parameters: dict[tuple, dict[str, typing.Any]] = {}
         for d in path_item.get("parameters", []):
-            d = self.expand_specification(d)
+            d = self._resolve_object(d)
             parameters[self._parameter_identity(d)] = d
         for d in operation.get("parameters", []):
-            d = self.expand_specification(d)
+            d = self._resolve_object(d)
             parameters[self._parameter_identity(d)] = d
         return list(parameters.values())
 
@@ -231,6 +294,9 @@ class Apiman:
         if not schema:
             return None
         schema.pop("collectionFormat", None)
+        if schema.get("type") == "file":
+            # OpenAPI 2 file fields are validated by their file name.
+            schema["type"] = "string"
         return schema
 
     def _parameter_name(self, parameter: dict[str, typing.Any]) -> str:
@@ -268,53 +334,27 @@ class Apiman:
                 return location
         return None
 
-    def _media_type_matches(self, location: str, expected: str, actual: str) -> bool:
-        expected_type = self._normalize_media_type(expected)
-        actual_type = self._normalize_media_type(actual)
-        if actual_type == expected_type:
-            return True
-        if location == "json":
-            return expected_type == "application/json" and actual_type.endswith("+json")
-        if location == "xml":
-            return expected_type in (
-                "application/xml",
-                "text/xml",
-            ) and actual_type.endswith("+xml")
-        return False
-
-    def _request_body_schema(
-        self, schema: dict[str, typing.Any], required: bool
-    ) -> dict[str, typing.Any]:
-        # ``requestBody.required`` describes transport presence, not the JSON
-        # value. In particular, a present JSON ``null`` body is valid when the
-        # declared OpenAPI 3.1 schema allows null. Presence is checked by
-        # ``has_request_body`` during validation instead of rewriting the
-        # caller's schema.
-        _ = required
-        return copy.deepcopy(schema)
-
-    def _assign_body_schema(
-        self,
-        schema: dict[str, typing.Any],
-        location: str,
-        media_type: str,
-        body_schema: dict[str, typing.Any],
-    ) -> None:
-        # Keep each declared media type paired with its own schema. Collapsing
-        # application/json and application/problem+json into a location-level
-        # anyOf would let a request validate against the wrong media schema.
-        # e.g. {"json": [("application/json", schema_a),
-        #                 ("application/problem+json", schema_b)]}
-        schema[self.BODY_MEDIA_TYPES_KEY].setdefault(location, []).append(
-            (media_type, body_schema)
-        )
+    def _media_type_rank(self, expected: str, actual: str) -> int:
+        """Return how specifically ``expected`` matches ``actual``; 0 is no match."""
+        expected = self._normalize_media_type(expected)
+        if actual == expected:
+            return 4
+        # e.g. application/json also describes application/problem+json
+        if expected == "application/json" and actual.endswith("+json"):
+            return 3
+        if expected in ("application/xml", "text/xml") and actual.endswith("+xml"):
+            return 3
+        if expected == "*/*":
+            return 1
+        if expected.endswith("/*") and actual.startswith(expected[:-1]):
+            return 2
+        return 0
 
     def _openapi2_consumes(self, path: str, method: str) -> list[str]:
         operation = self.specification["paths"][path][method]
-        consumes = operation.get("consumes") or self.specification.get("consumes")
-        if consumes:
-            return list(consumes)
-        return list(self.VALIDATE_REQUEST_CONTENT_TYPES["json"])
+        return list(
+            operation.get("consumes") or self.specification.get("consumes") or []
+        )
 
     def _is_body_location(self, location: str) -> bool:
         return location in self.VALIDATE_REQUEST_CONTENT_TYPES
@@ -330,11 +370,10 @@ class Apiman:
             "header": {},
             "path": {},
             "cookie": {},
-            "json": {},
-            "xml": {},
-            "form": {},
             self.BODY_REQUIRED_KEY: False,
-            self.BODY_MEDIA_TYPES_KEY: {},
+            # Keep each media type paired with its own schema, e.g.
+            # [("application/json", schema_a), ("application/problem+json", schema_b)]
+            self.BODY_MEDIA_TYPES_KEY: [],
         }
         if (
             "paths" not in self.specification
@@ -365,16 +404,13 @@ class Apiman:
             elif d.get("in") == "formData":
                 _schema = form_schema
             elif self.version[0] <= 2 and d.get("in") == "body" and "schema" in d:
-                body_required = d.get("required", False)
-                body_schema = self._request_body_schema(d["schema"], body_required)
-                schema[self.BODY_REQUIRED_KEY] = (
-                    schema[self.BODY_REQUIRED_KEY] or body_required
-                )
-                for media_type in self._openapi2_consumes(path, method):
-                    location = self._media_type_location(media_type)
-                    if not location:
-                        continue
-                    self._assign_body_schema(schema, location, media_type, body_schema)
+                schema[self.BODY_REQUIRED_KEY] = d.get("required", False)
+                body_schema = self._bundle_refs(d["schema"])
+                schema[self.BODY_MEDIA_TYPES_KEY] = [
+                    (media_type, body_schema)
+                    for media_type in self._openapi2_consumes(path, method)
+                    or self.VALIDATE_REQUEST_CONTENT_TYPES["json"]
+                ]
                 continue
             else:
                 continue
@@ -384,27 +420,35 @@ class Apiman:
             ("header", header_schema),
             ("path", path_schema),
             ("cookie", cookie_schema),
-            ("form", form_schema),
         ):
             if s["properties"]:
-                schema[k] = s
+                schema[k] = self._bundle_refs(s)
+        if form_schema["properties"]:
+            form_types = self.VALIDATE_REQUEST_CONTENT_TYPES["form"]
+            body_schema = self._bundle_refs(form_schema)
+            schema[self.BODY_REQUIRED_KEY] = bool(form_schema["required"])
+            schema[self.BODY_MEDIA_TYPES_KEY] = [
+                (media_type, body_schema)
+                for media_type in [
+                    media_type
+                    for media_type in self._openapi2_consumes(path, method)
+                    if self._media_type_location(media_type) == "form"
+                ]
+                or form_types
+            ]
         # request body
         if self.version[0] > 2:
             request_body = self.specification["paths"][path][method].get(
                 "requestBody", {}
             )
-            request_body = self.expand_specification(request_body)
-            required = request_body.get("required", False)
-            if request_body.get("content"):
-                schema[self.BODY_REQUIRED_KEY] = required
-            for media_type, media_schema in request_body.get("content", {}).items():
-                location = self._media_type_location(media_type)
-                if not location:
-                    continue
-                body_schema = self._request_body_schema(
-                    media_schema.get("schema", {}), required
-                )
-                self._assign_body_schema(schema, location, media_type, body_schema)
+            request_body = self._resolve_object(request_body)
+            content = request_body.get("content") or {}
+            if content:
+                schema[self.BODY_REQUIRED_KEY] = request_body.get("required", False)
+            schema[self.BODY_MEDIA_TYPES_KEY] = [
+                (media_type, self._bundle_refs((media_schema or {}).get("schema", {})))
+                for media_type, media_schema in content.items()
+            ]
         self._path_schemas[cache_key] = schema
         return schema
 
@@ -437,23 +481,80 @@ class Apiman:
             return bool(body)
         return False
 
+    async def async_has_request_body(self, request: typing.Any, location: str) -> bool:
+        return self.has_request_body(request, location)
+
+    @staticmethod
+    def _declares_body(
+        content_length: typing.Union[str, int, None],
+        transfer_encoding: typing.Optional[str],
+    ) -> typing.Optional[bool]:
+        """Read body presence from HTTP framing; ``None`` means it is unknown."""
+        if transfer_encoding:
+            return True
+        try:
+            return int(content_length) > 0  # type: ignore
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _collect_values(
+        *groups: typing.Iterable[tuple[str, list[typing.Any]]],
+    ) -> dict[str, typing.Any]:
+        # e.g. [("tag", ["red", "blue"]), ("name", ["a"])]
+        #   -> {"tag": ["red", "blue"], "name": "a"}
+        collected: dict[str, list[typing.Any]] = {}
+        for group in groups:
+            for key, values in group:
+                collected.setdefault(key, []).extend(values)
+        return {
+            key: values if len(values) > 1 else values[0]
+            for key, values in collected.items()
+            if values
+        }
+
+    def _resolve_bundled(
+        self, schema: typing.Any, root: dict[str, typing.Any]
+    ) -> dict[str, typing.Any]:
+        seen = set()
+        while isinstance(schema, dict) and isinstance(schema.get("$ref"), str):
+            ref = schema["$ref"]
+            name = ref.rsplit("/", 1)[-1]
+            if ref in seen or name not in root.get(self.REFS_KEY, {}):
+                break
+            seen.add(ref)
+            schema = root[self.REFS_KEY][name]
+        return schema if isinstance(schema, dict) else {}
+
     def _normalize_request_data(
         self, location: str, data: typing.Any, schema: dict[str, typing.Any]
     ) -> typing.Any:
         if location == "header" and isinstance(data, dict):
             data = {str(key).lower(): value for key, value in data.items()}
+        elif location == "path" and isinstance(data, dict):
+            # e.g. Flask's <uuid:id> yields a UUID object
+            data = {
+                key: value
+                if value is None or isinstance(value, (str, int, float, list, dict))
+                else str(value)
+                for key, value in data.items()
+            }
 
-        if not isinstance(data, dict) or schema.get("type") != "object":
+        # JSON has native arrays, so only text transports need coercion.
+        if location == "json" or not isinstance(data, dict):
             return data
-
+        root = schema
+        schema = self._resolve_bundled(schema, root)
         properties = schema.get("properties", {})
         normalized = dict(data)
         for name, property_schema in properties.items():
             if name not in normalized:
                 continue
             value = normalized[name]
-            if property_schema.get("type") == "array":
-                if not isinstance(value, list):
+            types = self._resolve_bundled(property_schema, root).get("type")
+            types = types if isinstance(types, list) else [types]
+            if "array" in types:
+                if not isinstance(value, list) and "string" not in types:
                     # e.g. {"tags": "red"} -> {"tags": ["red"]}
                     normalized[name] = [value]
             elif isinstance(value, list) and len(value) == 1:
@@ -461,77 +562,114 @@ class Apiman:
                 normalized[name] = value[0]
         return normalized
 
+    def _match_body_schema(
+        self,
+        request: typing.Any,
+        schema: dict[str, typing.Any],
+        ignore: typing.Sequence[str],
+    ) -> typing.Optional[tuple[bool, typing.Optional[str], typing.Any]]:
+        """Select the body schema for the request's content type.
+
+        Returns ``None`` without a body to check, otherwise
+        ``(matched, location, body_schema)``. ``location`` is ``None`` for
+        content types that APIMAN cannot parse.
+        """
+        declared = [
+            (media_type, body_schema)
+            for media_type, body_schema in schema.get(self.BODY_MEDIA_TYPES_KEY, [])
+            if self._media_type_location(media_type) not in ignore
+        ]
+        actual = self._normalize_media_type(self.get_request_content_type(request))
+        location = self._media_type_location(actual)
+        if not declared or location in ignore:
+            return None
+        rank, body_schema = max(
+            (
+                (self._media_type_rank(media_type, actual), body_schema)
+                for media_type, body_schema in declared
+            ),
+            key=lambda item: item[0],
+        )
+        return rank > 0, location, body_schema
+
+    @staticmethod
+    def _missing_body_error() -> jsonschema_rs.ValidationError:
+        # The exception constructor changes between jsonschema-rs releases, so
+        # start from an error raised by the library itself.
+        message = "Miss body content"
+        try:
+            jsonschema_rs.validator_for(False).validate(None)
+        except jsonschema_rs.ValidationError as e:
+            e.message = message
+            e.verbose_message = message
+            e.args = (message,)
+            return e.with_traceback(None)
+        raise AssertionError("A false schema must reject every value")
+
+    def _iter_parameter_schema(
+        self, schema: dict[str, typing.Any], ignore: typing.Sequence[str]
+    ) -> typing.Generator[tuple[str, dict], None, None]:
+        for k in self.PARAMETER_LOCATIONS:
+            if k not in ignore and schema.get(k):
+                yield k, schema[k]
+
     def iter_request_schema(
         self, request: typing.Any, ignore: typing.Sequence[str] = tuple()
     ) -> typing.Generator[tuple[str, dict], None, None]:
-        _ignore = set(ignore)
         schema = self.get_request_schema(request)
-        body_media_types = schema.get(self.BODY_MEDIA_TYPES_KEY, {})
-        body_schema_count = body_miss_count = 0
-        for k, s in schema.items():
-            if k.startswith("__") or k in _ignore:
-                continue
-            declared_bodies = body_media_types.get(k, [])
-            if self._is_body_location(k) and declared_bodies:
-                body_schema_count += 1
-                content_type = self.get_request_content_type(request)
-                matches = [
-                    (media_type, body_schema)
-                    for media_type, body_schema in declared_bodies
-                    if self._media_type_matches(k, media_type, content_type)
-                ]
-                if not matches:
-                    body_miss_count += 1
-                    continue
-                actual_type = self._normalize_media_type(content_type)
-                # Prefer an explicit declaration over a structured-suffix
-                # fallback. e.g. application/problem+json selects its own
-                # schema instead of the generic application/json schema.
-                exact_matches = [
-                    body_schema
-                    for media_type, body_schema in matches
-                    if self._normalize_media_type(media_type) == actual_type
-                ]
-                yield k, exact_matches[0] if exact_matches else matches[0][1]
-                continue
-            if s:
-                yield k, s
-        if (
-            body_schema_count
-            and body_schema_count == body_miss_count
-            and schema.get(self.BODY_REQUIRED_KEY, False)
-        ):
-            raise jsonschema_rs.ValidationError(
-                "Miss body content", "Miss body content", [], []
-            )
+        yield from self._iter_parameter_schema(schema, ignore)
+        match = self._match_body_schema(request, schema, ignore)
+        if match is None:
+            return
+        matched, location, body_schema = match
+        if matched and location:
+            yield location, body_schema
+            return
+        self._check_body_presence(schema, matched, self.has_request_body(request, ""))
+
+    def _check_body_presence(
+        self, schema: dict[str, typing.Any], matched: bool, has_body: bool
+    ) -> None:
+        rejected = not matched if has_body else schema.get(self.BODY_REQUIRED_KEY)
+        if rejected:
+            raise self._missing_body_error()
+
+    def _validate_data(self, location: str, data: typing.Any, schema: typing.Any):
+        if isinstance(schema, dict):
+            data = self._normalize_request_data(location, data, schema)
+        validator = (
+            schema.validator
+            if isinstance(schema, _RequestSchema)
+            else _build_validator(schema)
+        )
+        validator.validate(data)
 
     def validate_request(
         self, request: typing.Any, ignore: typing.Sequence[str] = tuple()
     ):
         for k, s in self.iter_request_schema(request, ignore=ignore):
-            data = self.get_request_data(request, k)
             if self._is_body_location(k) and not self.has_request_body(request, k):
-                if self.get_request_schema(request).get(self.BODY_REQUIRED_KEY, False):
-                    raise jsonschema_rs.ValidationError(
-                        "Miss body content", "Miss body content", [], []
-                    )
+                self._check_body_presence(self.get_request_schema(request), True, False)
                 continue
-            data = self._normalize_request_data(k, data, s)
-            jsonschema_rs.JSONSchema(s).validate(data)
+            self._validate_data(k, self.get_request_data(request, k), s)
 
     async def async_validate_request(
         self, request: typing.Any, ignore: typing.Sequence[str] = tuple()
     ):
-        for k, s in self.iter_request_schema(request, ignore=ignore):
-            data = await self.async_get_request_data(request, k)
-            if self._is_body_location(k) and not self.has_request_body(request, k):
-                if self.get_request_schema(request).get(self.BODY_REQUIRED_KEY, False):
-                    raise jsonschema_rs.ValidationError(
-                        "Miss body content", "Miss body content", [], []
-                    )
-                continue
-            data = self._normalize_request_data(k, data, s)
-            jsonschema_rs.JSONSchema(s).validate(data)
+        schema = self.get_request_schema(request)
+        for k, s in self._iter_parameter_schema(schema, ignore):
+            self._validate_data(k, await self.async_get_request_data(request, k), s)
+
+        match = self._match_body_schema(request, schema, ignore)
+        if match is None:
+            return
+        matched, location, body_schema = match
+        parsed_location = (location or "") if matched else ""
+        has_body = await self.async_has_request_body(request, parsed_location)
+        self._check_body_presence(schema, matched, has_body)
+        if has_body and parsed_location:
+            data = await self.async_get_request_data(request, parsed_location)
+            self._validate_data(parsed_location, data, body_schema)
 
     def from_file(self, file_path: str) -> typing.Callable:
         def decorator(func: typing.Callable) -> typing.Callable:

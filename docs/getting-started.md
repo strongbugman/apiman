@@ -2,7 +2,7 @@
 
 ## Install
 
-APIMAN supports Python 3.9 through 3.12.
+APIMAN supports Python 3.10 through 3.14.
 
 Install APIMAN and your chosen framework:
 
@@ -16,15 +16,13 @@ pip install apiman starlette uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from apiman.starlette import Apiman
 
-app = Starlette()
 apiman = Apiman()
-apiman.init_app(app)
 
 
-@app.route("/hello", methods=["GET"])
 async def hello(request: Request):
     """
     summary: Say hello
@@ -40,6 +38,10 @@ async def hello(request: Request):
     """
     apiman.validate_request(request)
     return JSONResponse({"message": f"Hello, {request.query_params['name']}!"})
+
+
+app = Starlette(routes=[Route("/hello", hello)])
+apiman.init_app(app)
 ```
 
 Run it:

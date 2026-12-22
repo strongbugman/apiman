@@ -80,12 +80,13 @@ class Apiman(_Apiman):
         elif k == "json":
             return request.json
         elif k == "form":
-            # e.g. [("tag", ["red", "blue"])]
-            #   -> {"tag": ["red", "blue"]}
-            return {
-                key: values if len(values) > 1 else values[0]
-                for key, values in request.form.lists()
-            }
+            return self._collect_values(
+                request.form.lists(),
+                (
+                    (key, [f.filename for f in files if f.filename])
+                    for key, files in request.files.lists()
+                ),
+            )
         elif k == "xml":
             return self.xmltodict(request.data)
         else:
@@ -93,8 +94,11 @@ class Apiman(_Apiman):
 
     def has_request_body(self, request: Request, location: str) -> bool:
         _ = location
-        if request.content_length is not None:
-            return request.content_length > 0
+        declared = self._declares_body(
+            request.content_length, request.headers.get("Transfer-Encoding")
+        )
+        if declared is not None:
+            return declared
         return bool(request.get_data(cache=True))
 
     def load_specification(self, app: typing.Optional[Flask] = None) -> dict:

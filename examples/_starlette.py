@@ -1,8 +1,8 @@
 """OpenAPI2(Swagger) with Starlette"""
 
-import pytest
 import anyio
 import httpx
+import pytest
 from starlette.applications import Starlette
 from starlette.endpoints import HTTPEndpoint
 from starlette.requests import Request
@@ -38,7 +38,6 @@ apiman.add_schema(
 
 
 # define routes and schema(in doc string)
-@app.route("/cat/{id}/")
 class Cat(HTTPEndpoint):
     """
     Declare multi method
@@ -98,13 +97,11 @@ class Cat(HTTPEndpoint):
 
 
 # define doc by yaml or json file
-@sub_app.route("/cats/", methods=["GET"])
 @apiman.from_file("./examples/docs/cats_get.yml")
 def list_cats(req: Request):
     return JSONResponse(list(CATS.values()))
 
 
-@sub_app.route("/cats/", methods=["POST"])
 @apiman.from_file("./examples/docs/cats_post.json")
 async def create_cat(req: Request):
     await apiman.async_validate_request(req)
@@ -113,7 +110,6 @@ async def create_cat(req: Request):
     return JSONResponse(cat)
 
 
-@sub_app.route("/cats_form/", methods=["POST"])
 async def create_cat_by_form(req: Request):
     """
     summary: create cat by request form data
@@ -147,6 +143,10 @@ async def create_cat_by_form(req: Request):
     return JSONResponse(cat)
 
 
+app.add_route("/cat/{id}/", Cat)
+sub_app.add_route("/cats/", list_cats, methods=["GET"])
+sub_app.add_route("/cats/", create_cat, methods=["POST"])
+sub_app.add_route("/cats_form/", create_cat_by_form, methods=["POST"])
 app.mount("/", sub_app)
 
 

@@ -38,7 +38,15 @@ Body validation selects a schema from the request's `Content-Type` header:
 
 Parameters such as `charset=utf-8` are ignored during matching. JSON and XML structured suffixes are treated semantically: for example, `application/problem+json` matches an `application/json` schema.
 
-If the operation defines body schemas but the request content type matches none of them, validation fails with a missing-body-content error. A required `requestBody` or OpenAPI 2 `body` parameter rejects a missing `None` body even when the body schema itself would otherwise allow any value.
+Wildcard declarations such as `application/*` and `*/*` are supported, and the most specific declaration wins. Bodies in a declared type that APIMAN cannot parse, such as `application/octet-stream`, are accepted without schema validation.
+
+If the operation defines body schemas but a request sends a body whose content type matches none of them, or has no content type, validation fails with a missing-body-content error, even when the body is optional. A request without a body passes unless the body is required. A required `requestBody` or OpenAPI 2 `body` parameter rejects a missing `None` body even when the body schema itself would otherwise allow any value.
+
+## File uploads
+
+Uploaded files in `multipart/form-data` bodies are validated by file name, so declare them as `type: string` with `format: binary` (OpenAPI 3) or `type: file` (OpenAPI 2). File content is not inspected. A file field submitted without a file counts as missing.
+
+Falcon exposes multipart bodies as a stream that can be read only once, so APIMAN cannot validate them there. Skip them with `ignore=["form"]`.
 
 ## Header names
 
@@ -76,5 +84,7 @@ schema:
 ```
 
 Repeated values for scalar schemas remain invalid. APIMAN does not parse comma-separated, space-separated, pipe-separated, or deep-object query serialization into nested structures; use repeated values for common arrays or parse those encodings before validation.
+
+JSON bodies are validated as sent: a single value is not accepted for an array, or the reverse.
 
 Use a JSON body when native integer, boolean, object, or nested array values are required.

@@ -101,10 +101,16 @@ class Apiman(_Apiman):
         elif k == "json":
             return self.json_loads(handler.request.body)
         elif k == "form":
-            return {
-                k: [item.decode() for item in v] if len(v) > 1 else v[0].decode()
-                for k, v in handler.request.body_arguments.items()
-            }
+            return self._collect_values(
+                (
+                    (key, [item.decode() for item in values])
+                    for key, values in handler.request.body_arguments.items()
+                ),
+                (
+                    (key, [f.filename for f in files if f.filename])
+                    for key, files in handler.request.files.items()
+                ),
+            )
         elif k == "xml":
             return self.xmltodict(handler.request.body)
         else:

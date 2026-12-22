@@ -16,7 +16,7 @@ make env-info
 ```bash
 make lint      # Ruff checks and mypy
 make test      # install, lint, pytest, and coverage
-make test-all  # isolated Python 3.9-3.12 Nox sessions
+make test-all  # Python 3.10-3.14 and oldest supported frameworks
 make docs      # strict MkDocs build
 make build     # build wheel and source distribution
 ```
@@ -41,7 +41,7 @@ Open the local URL printed by MkDocs. `make docs` uses strict mode, so broken in
 
 The `Test and Release` workflow runs on pushes and pull requests targeting `master`:
 
-1. Test Python 3.9, 3.10, 3.11, and 3.12.
+1. Test Python 3.10 through 3.14 with current frameworks, and Python 3.10 with the oldest supported ones.
 2. Upload test coverage to Codecov.
 3. Build the documentation in strict mode; pushes to `master` publish it to GitHub Pages in a separate `deploy-docs` job.
 4. On a successful push to `master`, inspect PyPI, the unprefixed git tag, and the GitHub Release independently for the `pyproject.toml` version.

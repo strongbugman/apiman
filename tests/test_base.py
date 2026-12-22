@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import copy
 from dataclasses import dataclass, field
 from typing import Any
 
 import jsonschema_rs
 import pytest
 
+from apiman import base
 from apiman.base import Apiman as BaseApiman
 
 
@@ -704,3 +707,191 @@ def test_required_body_without_a_media_schema_still_requires_payload() -> None:
             data={"json": None},
         )
     )
+
+
+OK = {"200": {"description": "OK"}}
+
+
+def _body_apiman(
+    content: dict[str, Any], required: bool = False, schemas: dict | None = None
+) -> Apiman:
+    apiman = Apiman()
+    for name, schema in (schemas or {}).items():
+        apiman.add_schema(name, schema)
+    apiman.add_path(
+        "/items",
+        {
+            "requestBody": {"required": required, "content": content},
+            "responses": OK,
+        },
+        method="post",
+    )
+    return apiman
+
+
+def _post(content_type: str, **data: Any) -> Request:
+    return Request(
+        "/items", method="POST", headers={"content-type": content_type}, data=data
+    )
+
+
+def test_nested_and_recursive_refs_are_resolved_without_changing_the_document() -> None:
+    schemas = {
+        "Name": {"type": "string"},
+        "Cat": {
+            "type": "object",
+            "properties": {
+                "name": {"$ref": "#/components/schemas/Name"},
+                "child": {"$ref": "#/components/schemas/Cat"},
+            },
+            "required": ["name"],
+        },
+    }
+    apiman = _body_apiman(
+        {"application/json": {"schema": {"$ref": "#/components/schemas/Cat"}}},
+        schemas=schemas,
+    )
+    before = copy.deepcopy(apiman.specification)
+
+    apiman.validate_request(
+        _post("application/json", json={"name": "a", "child": {"name": "b"}})
+    )
+    with pytest.raises(jsonschema_rs.ValidationError):
+        apiman.validate_request(
+            _post("application/json", json={"name": "a", "child": {"name": 1}})
+        )
+    assert apiman.specification == before
+
+
+def test_referenced_parameter_and_array_schema_are_resolved() -> None:
+    apiman = Apiman()
+    apiman.add_schema("Tags", {"type": "array", "items": {"type": "string"}})
+    apiman.specification["components"]["parameters"] = {
+        "Tags": {
+            "name": "tag",
+            "in": "query",
+            "required": True,
+            "schema": {"$ref": "#/components/schemas/Tags"},
+        }
+    }
+    apiman.add_path(
+        "/items",
+        {"parameters": [{"$ref": "#/components/parameters/Tags"}], "responses": OK},
+        method="get",
+    )
+
+    apiman.validate_request(Request("/items", data={"query": {"tag": "red"}}))
+    with pytest.raises(jsonschema_rs.ValidationError):
+        apiman.validate_request(Request("/items", data={"query": {}}))
+
+
+def test_ref_with_escaped_pointer_and_wrong_ref() -> None:
+    apiman = _body_apiman({})
+    assert apiman.get_by_ref("#/paths/~1items/post/responses") == OK
+    with pytest.raises(ValueError, match="Wrong ref"):
+        apiman.get_by_ref("#/components/schemas/Missing")
+
+
+@pytest.mark.parametrize("content_type", ["text/plain", ""])
+def test_optional_body_with_undeclared_content_type_is_rejected(
+    content_type: str,
+) -> None:
+    apiman = _body_apiman({"application/json": {"schema": {"type": "object"}}})
+
+    with pytest.raises(jsonschema_rs.ValidationError, match="Miss body content"):
+        apiman.validate_request(_post(content_type, **{"": "raw"}))
+    with pytest.raises(jsonschema_rs.ValidationError, match="Miss body content"):
+        asyncio.run(apiman.async_validate_request(_post(content_type, **{"": "raw"})))
+    apiman.validate_request(_post(content_type))
+    apiman.validate_request(_post(content_type, **{"": "raw"}), ignore=["json"])
+
+
+def test_wildcard_and_unparsed_media_types() -> None:
+    apiman = _body_apiman(
+        {
+            "application/*": {"schema": {"type": "object"}},
+            "text/plain": {"schema": {"type": "string"}},
+        },
+        required=True,
+    )
+
+    for content_type in ("text/plain", "application/octet-stream"):
+        apiman.validate_request(_post(content_type, **{"": "raw"}))
+        with pytest.raises(jsonschema_rs.ValidationError):
+            apiman.validate_request(_post(content_type))
+        with pytest.raises(jsonschema_rs.ValidationError):
+            asyncio.run(apiman.async_validate_request(_post(content_type)))
+    apiman.validate_request(_post("application/json", json={}))
+    with pytest.raises(jsonschema_rs.ValidationError):
+        apiman.validate_request(_post("application/json", json=[]))
+    with pytest.raises(jsonschema_rs.ValidationError):
+        apiman.validate_request(_post("image/png"))
+
+
+def test_json_values_are_not_coerced() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    apiman = _body_apiman({"application/json": {"schema": schema}})
+
+    for data in ({"name": ["a"]}, {"tags": "a"}):
+        with pytest.raises(jsonschema_rs.ValidationError):
+            apiman.validate_request(_post("application/json", json=data))
+
+
+def test_openapi2_form_data() -> None:
+    apiman = Apiman()
+    apiman.specification = _base_spec("2.0")
+    apiman.add_path(
+        "/items",
+        {
+            "parameters": [
+                {"name": "n", "in": "formData", "type": "string", "required": True},
+                {"name": "f", "in": "formData", "type": "file"},
+            ],
+            "responses": OK,
+        },
+        method="post",
+    )
+    form = "application/x-www-form-urlencoded"
+
+    apiman.validate_request(_post(form, form={"n": "a", "f": "a.txt"}))
+    for request in (_post(form), _post(""), _post(form, form={"f": "a.txt"})):
+        with pytest.raises(jsonschema_rs.ValidationError):
+            apiman.validate_request(request)
+
+
+def test_formats_are_validated() -> None:
+    apiman = _body_apiman(
+        {"application/json": {"schema": {"type": "string", "format": "date"}}}
+    )
+
+    apiman.validate_request(_post("application/json", json="2026-01-01"))
+    with pytest.raises(jsonschema_rs.ValidationError):
+        apiman.validate_request(_post("application/json", json="tomorrow"))
+
+
+def test_validators_are_compiled_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    built = []
+    build = base._build_validator
+    monkeypatch.setattr(base, "_build_validator", lambda s: built.append(s) or build(s))
+    apiman = _body_apiman({"application/json": {"schema": {"type": "object"}}})
+
+    for _ in range(3):
+        apiman.validate_request(_post("application/json", json={}))
+    assert len(built) == 1
+
+
+def test_method_maps_on_one_path_are_merged_without_sharing_input() -> None:
+    apiman = Apiman()
+    get = {"get": {"responses": OK}}
+
+    apiman.add_path("/a", get)
+    apiman.add_path("/a", {"post": {"responses": OK}})
+
+    assert set(apiman.specification["paths"]["/a"]) == {"get", "post"}
+    assert set(get) == {"get"}
